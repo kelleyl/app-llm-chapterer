@@ -4,6 +4,7 @@ The purpose of this file is to define the metadata of the app with minimal impor
 DO NOT CHANGE the name of the file
 """
 import pathlib
+import re
 
 from mmif import DocumentTypes, AnnotationTypes
 
@@ -24,33 +25,47 @@ def appmetadata() -> AppMetadata:
     
     # first set up some basic information
     metadata = AppMetadata(
-        name="Llm Chapterer",
-        description="",  # briefly describe what the purpose and features of the app
-        app_license="",  # short name for a software license like MIT, Apache2, GPL, etc.
-        identifier="llm-chapterer",  # should be a single string without whitespaces. If you don't intent to publish this app to the CLAMS app-directory, please use a full IRI format.
-        url="https://fakegithub.com/some/repository",  # a website where the source code and full documentation of the app is hosted
-        # (if you are on the CLAMS team, this MUST be "https://github.com/clamsproject/app-llm-chapterer"
-        # (see ``.github/README.md`` file in this directory for the reason)
-        analyzer_version='version_X', # use this IF THIS APP IS A WRAPPER of an existing computational analysis algorithm
-        # (it is very important to pinpoint the primary analyzer version for reproducibility)
-        # (for example, when the app's implementation uses ``torch``, it doesn't make the app a "torch-wrapper")
-        # (but, when the app doesn't implementaion any additional algorithms/model/architecture, but simply use API's of existing, for exmaple, OCR software, it is a wrapper)
-        # if the analyzer is a python app, and it's specified in the requirements.txt
-        # this trick can also be useful (replace ANALYZER_NAME with the pypi dist name)
-        analyzer_version=[l.strip().rsplit('==')[-1] for l in open(pathlib.Path(__file__).parent / 'requirements.txt').readlines() if re.match(r'^ANALYZER_NAME==', l)][0],
-        analyzer_license="",  # short name for a software license
+        name="LLM Chapterer",
+        description="Uses a sliding window approach to analyze video content and identify chapter boundaries. For each window, collects overlapping annotations (SWT TimeFrames and Whisper transcripts) and uses SmolLM2-135M-Instruct to detect chapter boundaries, marked as TimePoint annotations.",
+        app_license="Apache2.0",
+        identifier="llm-chapterer",
+        url="https://github.com/clamsproject/app-llm-chapterer",
+        analyzer_version="Qwen2.5-1.5B-Instruct",
+        analyzer_license="Apache2.0",
     )
-    # and then add I/O specifications: an app must have at least one input and one output
-    metadata.add_input(DocumentTypes.Document)
-    metadata.add_output(AnnotationTypes.Thing, typeSpecificProperty='property-value')
     
-    # (optional) and finally add runtime parameter specifications
-    metadata.add_parameter(name='a_param', description='example parameter description',
-                           type='boolean', default='false')
-    # metadta.add_parameter(more...)
+    # Input: VideoDocument and annotations from SWT and Whisper
+    metadata.add_input(DocumentTypes.VideoDocument)
+    metadata.add_input(AnnotationTypes.TimeFrame)  # From SWT detection
+    metadata.add_input(AnnotationTypes.Sentence)  # From Whisper transcript
     
-    # CHANGE this line and make sure return the compiled `metadata` instance
-    return None
+    # Output: TimePoint annotations for chapter boundaries
+    metadata.add_output(AnnotationTypes.TimePoint)
+    
+    # Runtime parameters
+    metadata.add_parameter(
+        name='modelName',
+        description='HuggingFace model identifier for the language model to use',
+        type='string',
+        default='Qwen/Qwen2.5-1.5B-Instruct'
+    )
+    
+    metadata.add_parameter(
+        name='windowSize',
+        description='Size of the sliding window in milliseconds for analyzing video content',
+        type='integer',
+        default='120000'
+    )
+    
+    metadata.add_parameter(
+        name='stepSize',
+        description='Step size in milliseconds for sliding the window across the video',
+        type='integer',
+        default='60000'
+    )
+    
+    # Return the compiled metadata instance
+    return metadata
 
 
 # DO NOT CHANGE the main block
