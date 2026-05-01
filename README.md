@@ -1,66 +1,107 @@
-# TO_DEVS: BURN AFTER READING
+# LLM Chapterer
 
-Delete this section of the document once the app development is done, before publishing the repository.
-
----
-This skeleton code is a scaffolding for Python-based CLAMS app development. Specifically, it contains
-
-1. `app.py` and `metadata.py` to write the app
-1. `requirements.txt` to specify python dependencies
-1. `Containerfile` to containerize the app and specify system dependencies
-1. `.gitignore` and `.dockerignore` files listing commonly ignored files
-1. an empty `LICENSE` file to replace with an actual license information of the app
-1. This `README.md` file for additional information not specified in the general user manual at https://apps.clams.ai/clamsapp
-1. A number of GitHub Actions workflows for issue/bugreport management
-1. A GHA workflow to publish app images upon any push of a git tag
-   * **NOTE**: All GHA workflows included are designed to only work in repositories under `clamsproject` organization.
-
-Before pushing your first commit, please make sure to delete this section of the document.
-
-Then use the following section to document any additional information specific to this app. If your app works significantly different from what's described in the generic readme file, be as specific as possible.
-
-
-> **warning**
-> TO_DEVS: Delete these `TO_DEVS` notes and warnings before publishing the repository.
-
----
-
-# Llm Chapterer
-
-> **warning**
-> TO_DEVS: Again, delete these `TO_DEVS` notes and warnings before publishing the repository.
+CLAMS app that aligns an ordered list of named broadcast segments (typically parsed from the uploader's description) to time ranges in an input video. Wraps the chaptering recipes from the ChicagoTV+ thesis work as a single deployable app, with the active recipe selected via the `recipe` runtime parameter.
 
 ## Description
 
-> **note**
-> TO_DEVS: A brief description of the app, expected behavior, underlying software/library/technology, etc.
+The app expects an input MMIF that already contains:
+
+- a `VideoDocument` (required)
+- typically a Parakeet ASR view (sentence + token + timeframe + alignment annotations)
+- optionally a TransNet shot view (shot-boundary timeframes)
+- optionally a `TextDocument` carrying the uploader description
+
+It loads any signals it finds (ASR, shots, optional SWT scene labels), parses the description if present, runs the configured recipe, and writes one `TimeFrame` per predicted chapter into a fresh view. Each chapter has `start`, `end` (ms), and `text` (chapter title) properties. Recipe metadata and the resolved bullet count are stashed in the view metadata via `add_app_configuration`.
+
+### Recipes
+
+| Recipe | Needs description? | Notes |
+|---|---|---|
+| `m0` | no | Uniform-N floor baseline. No LM. |
+| `m3` | no | Sliding-window LLM boundary classifier. Boundaries only, no titles. Mean Pk ~0.26 on cas-2024 gold (Qwen3.5-9B). |
+| `m4-flat` (default) | yes | Single-shot description-conditioned alignment. Strongest on cas-2024 gold (Pk down to 0.028 on best videos). |
+| `m4-rec` | yes | Recursive description-conditioned alignment for videos that overflow long-context. Per-bullet worker calls. |
 
 ## User instruction
 
-General user instructions for CLAMS apps are available at [CLAMS Apps documentation](https://apps.clams.ai/clamsapp).
-
-Below is a list of additional information specific to this app.
-
-> **note**
-> TO_DEVS: Below is a list of additional information specific to this app.
-
+General CLAMS-app usage: <https://apps.clams.ai/clamsapp>.
 
 ### System requirements
 
-> **note**
-> TO_DEVS: Any system-level software required to run this app. Usually include some of the following:
-> * supported OS and CPU architectures
-> * usage of GPU
-> * system package names (e.g. `ffmpeg`, `libav`, `libopencv-dev`, etc.)
-> * some example code snippet to install them on Debian/Ubuntu (because our base images are based on Debian)
->     * e.g. `apt-get update && apt-get install -y <package-name>`
+- Python 3.10+
+- Linux/macOS, CPU sufficient. **No GPU is loaded inside this container** — the app talks to an external OpenAI-compatible chat-completion endpoint (e.g., a vLLM server). Model weights live in the LM endpoint, not in the app image.
+- The LM endpoint must serve a model identified by the `lmModel` parameter (default `Qwen/Qwen3.5-9B`). For description-conditioned recipes the endpoint should advertise enough context window for the per-call payload (8K is fine for `m3` / `m4-rec`; `m4-flat` benefits from 32K+ on hour-long broadcasts).
 
-### Configurable runtime parameter
+### Description text input
 
-For the full list of parameters, please refer to the app metadata from the [CLAMS App Directory](https://apps.clams.ai) or the [`metadata.py`](metadata.py) file in this repository.
+The description text can come from one of two places, in priority order:
 
-> **warning**
-> TO_DEVS: If you're not developing this app for publishing on the CLAMS App Directory, the above paragraph is not applicable. Feel free to delete or change it.
+1. A `TextDocument` in the input MMIF (preferred). The app accepts any `TextDocument` whose `mime` starts with `text` and whose optional `role` is one of `description`, `uploader`, `metadata`, or unset.
+2. A fallback `descriptionPath` runtime parameter pointing to a `.txt` / `.description` file on the container filesystem.
 
-> **note**
-> TO_DEVS: all runtime parameters are supported to be VERY METICULOUSLY documented in the app's `metadata.py` file. However for some reason, if you need to use this space to elaborate what's already documented in `metadata.py`, feel free to do so.
+For `m4-flat` / `m4-rec` runs without any description text, the app records a warning in the output view and emits zero chapters rather than crashing.
+
+### Configurable runtime parameters
+
+See `metadata.py` for the authoritative list. Highlights:
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `recipe` | `m4-flat` | Which recipe to dispatch. |
+| `lmBaseUrl` | `http://localhost:8888/v1` | OpenAI-compatible chat endpoint. |
+| `lmModel` | `Qwen/Qwen3.5-9B` | Model identifier the endpoint serves. |
+| `lmTimeoutS` | 120.0 | Per-call timeout in seconds. |
+| `lmMaxTokens` | 2048 | Max output tokens. Bump to 8192+ for `m4-flat` on long videos. |
+| `descriptionPath` | `""` | Optional fallback file path for the description text. |
+| `prefixBulletTypes` | false | Prepend `Commercial: ` etc. to bare brand names from the parsed description. |
+| `windowSizeMs`, `stepMs`, `deduplicationWindowMs` | 120k / 60k / 15k | `m3` sliding-window parameters. |
+| `maxCallsPerVideo`, `snippetSizeMs`, `snippetOverlapMs` | 80 / 300k / 30k | `m4-rec` controller parameters. |
+| `nChapters` | 10 | `m0` uniform-baseline chapter count. |
+
+### Building and running
+
+Standard CLAMS pattern. Build:
+
+```bash
+podman build -t app-llm-chapterer:local .
+```
+
+Run as an HTTP server (development):
+
+```bash
+python3 app.py --port 5000
+```
+
+Or production:
+
+```bash
+python3 app.py --production
+```
+
+Annotate via REST:
+
+```bash
+curl -s -X POST http://localhost:5000/annotate \
+  -H 'Content-Type: application/json' \
+  --data-binary @input.mmif
+```
+
+CLI mode (one-shot, reads stdin/writes stdout):
+
+```bash
+python3 cli.py < input.mmif > output.mmif
+```
+
+### Tests
+
+A focused smoke test suite covers the MMIF -> recipe -> MMIF round-trip without hitting an LM:
+
+```bash
+pytest test_app.py
+```
+
+The recipe internals (M0 / M3 / M4-flat / M4-rec) are covered by the chaptering package's own test suite.
+
+## Provenance
+
+Built on the chaptering recipes developed for the ChicagoTV+ thesis chapter (cas-2024 gold + FuzzyMemoriesTV silver). The vendored `parsers/`, `eval/`, `recipes/` modules in this repository are copied from the chaptering package; they're kept here for self-contained container builds. Source of truth: `~/clams/chaptering/`.

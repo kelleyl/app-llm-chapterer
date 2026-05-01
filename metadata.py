@@ -1,77 +1,196 @@
 """
-The purpose of this file is to define the metadata of the app with minimal imports.
+App metadata for the LLM Chapterer CLAMS app.
 
-DO NOT CHANGE the name of the file
+DO NOT CHANGE the filename. The CLAMS SDK loads metadata via this module.
+
+This app wraps the chaptering recipes from the ChicagoTV+ thesis work
+(M0 uniform, M3 sliding-window, M4-flat description-conditioned single-shot,
+M4-rec recursive description-conditioned). It consumes a MMIF document
+containing a VideoDocument and (typically) a Parakeet ASR view + a TransNet
+shot view, and produces a new view with chapter TimeFrame annotations.
+
+For description-conditioned recipes (m4-flat, m4-rec) the app reads the
+uploader description from a TextDocument in the input MMIF (preferred) or
+falls back to a sibling .txt / .description file next to the video.
 """
-import pathlib
-import re
-
-from mmif import DocumentTypes, AnnotationTypes
 
 from clams.app import ClamsApp
 from clams.appmetadata import AppMetadata
+from mmif import AnnotationTypes, DocumentTypes
 
 
-# DO NOT CHANGE the function name
 def appmetadata() -> AppMetadata:
-    """
-    Function to set app-metadata values and return it as an ``AppMetadata`` obj.
-    Read these documentations before changing the code below
-    - https://sdk.clams.ai/appmetadata.html metadata specification.
-    - https://sdk.clams.ai/autodoc/clams.appmetadata.html python API
-    
-    :return: AppMetadata object holding all necessary information.
-    """
-    
-    # first set up some basic information
     metadata = AppMetadata(
         name="LLM Chapterer",
-        description="Uses a sliding window approach to analyze video content and identify chapter boundaries. For each window, collects overlapping annotations (SWT TimeFrames and Whisper transcripts) and uses SmolLM2-135M-Instruct to detect chapter boundaries, marked as TimePoint annotations.",
+        description=(
+            "Description-conditioned chapter alignment for archival broadcast "
+            "video. Aligns an ordered list of named segments (parsed from the "
+            "uploader description, or supplied as a TextDocument) to time "
+            "ranges in the input video. Multiple recipe variants are available "
+            "via the `recipe` parameter."
+        ),
         app_license="Apache2.0",
         identifier="llm-chapterer",
         url="https://github.com/clamsproject/app-llm-chapterer",
-        analyzer_version="Qwen2.5-1.5B-Instruct",
+        analyzer_version="dspy-3.x",
         analyzer_license="Apache2.0",
     )
-    
-    # Input: VideoDocument and annotations from SWT and Whisper
-    metadata.add_input(DocumentTypes.VideoDocument)
-    metadata.add_input(AnnotationTypes.TimeFrame)  # From SWT detection
-    metadata.add_input(AnnotationTypes.Sentence)  # From Whisper transcript
-    
-    # Output: TimePoint annotations for chapter boundaries
-    metadata.add_output(AnnotationTypes.TimePoint)
-    
-    # Runtime parameters
-    metadata.add_parameter(
-        name='modelName',
-        description='HuggingFace model identifier for the language model to use',
-        type='string',
-        default='Qwen/Qwen2.5-1.5B-Instruct'
+
+    metadata.add_input(DocumentTypes.VideoDocument, required=True)
+    metadata.add_input(
+        AnnotationTypes.TimeFrame,
+        required=False,
+        description=(
+            "Upstream TimeFrame annotations: Parakeet ASR sentence frames, "
+            "TransNet shot boundaries, and (optionally) SWT scene labels."
+        ),
     )
-    
-    metadata.add_parameter(
-        name='windowSize',
-        description='Size of the sliding window in milliseconds for analyzing video content',
-        type='integer',
-        default='120000'
+    metadata.add_input(
+        AnnotationTypes.Sentence,
+        required=False,
+        description="Parakeet ASR Sentence annotations linked to TimeFrames via Alignment.",
     )
-    
-    metadata.add_parameter(
-        name='stepSize',
-        description='Step size in milliseconds for sliding the window across the video',
-        type='integer',
-        default='60000'
+    metadata.add_input(
+        DocumentTypes.TextDocument,
+        required=False,
+        description=(
+            "Optional uploader description text. If present, the app parses it "
+            "with the FuzzyMemoriesTV-style description parser to extract "
+            "ordered chapter-candidate bullets used by the m4-flat / m4-rec recipes."
+        ),
     )
-    
-    # Return the compiled metadata instance
+
+    metadata.add_output(
+        AnnotationTypes.TimeFrame,
+        timeUnit="ms",
+        description=(
+            "One TimeFrame per predicted chapter. Properties: start, end (ms), "
+            "and text (chapter title; matches the description bullet text for "
+            "m4-flat / m4-rec, empty for m3 boundary-only output)."
+        ),
+    )
+
+    metadata.add_parameter(
+        name="recipe",
+        type="string",
+        choices=["m0", "m3", "m4-flat", "m4-rec"],
+        default="m4-flat",
+        description=(
+            "Which chapter-detection recipe to run. m4-flat is the strongest "
+            "on cas-2024 gold (mean Pk ~0.20 across 23 videos when bullets are "
+            "available). m3 is the boundary-only sliding-window classifier "
+            "that does not require a description. m0 is a uniform-N floor "
+            "baseline. m4-rec is the recursive variant for very long videos."
+        ),
+    )
+
+    metadata.add_parameter(
+        name="lmBaseUrl",
+        type="string",
+        default="http://localhost:8888/v1",
+        description="OpenAI-compatible chat-completion endpoint (e.g., a vLLM server).",
+    )
+    metadata.add_parameter(
+        name="lmModel",
+        type="string",
+        default="Qwen/Qwen3.5-9B",
+        description="Model identifier the LM endpoint serves.",
+    )
+    metadata.add_parameter(
+        name="lmApiKey",
+        type="string",
+        default="EMPTY",
+        description="API key for the LM endpoint (vLLM ignores; required by OpenAI-compatible clients).",
+    )
+    metadata.add_parameter(
+        name="lmTimeoutS",
+        type="number",
+        default=120.0,
+        description="Per-call timeout for LM requests in seconds.",
+    )
+    metadata.add_parameter(
+        name="lmMaxTokens",
+        type="integer",
+        default=2048,
+        description="Maximum tokens for LM responses. Bump higher for m4-flat on long videos.",
+    )
+
+    metadata.add_parameter(
+        name="descriptionPath",
+        type="string",
+        default="",
+        description=(
+            "Optional path to a sibling .txt / .description file containing the "
+            "uploader description. Used as a fallback when no TextDocument is "
+            "present in the input MMIF. Empty string disables the fallback."
+        ),
+    )
+    metadata.add_parameter(
+        name="prefixBulletTypes",
+        type="boolean",
+        default=False,
+        description=(
+            "When parsing FuzzyMemoriesTV-style descriptions, prepend type-implied "
+            "prefixes (e.g., 'Oil of Olay' inside a 'Commercials for:' block becomes "
+            "'Commercial: Oil of Olay'). Reserved for future tuning experiments."
+        ),
+    )
+
+    # m3-specific parameters
+    metadata.add_parameter(
+        name="windowSizeMs",
+        type="integer",
+        default=120000,
+        description="m3: sliding-window size in ms.",
+    )
+    metadata.add_parameter(
+        name="stepMs",
+        type="integer",
+        default=60000,
+        description="m3: sliding-window step in ms (50% overlap with windowSizeMs by default).",
+    )
+    metadata.add_parameter(
+        name="deduplicationWindowMs",
+        type="integer",
+        default=15000,
+        description="m3: collapse adjacent boundary predictions within this window.",
+    )
+
+    # m4-rec-specific parameters
+    metadata.add_parameter(
+        name="maxCallsPerVideo",
+        type="integer",
+        default=80,
+        description="m4-rec: hard cap on worker LM calls per video.",
+    )
+    metadata.add_parameter(
+        name="snippetSizeMs",
+        type="integer",
+        default=300000,
+        description="m4-rec: snippet window size for the worker LM.",
+    )
+    metadata.add_parameter(
+        name="snippetOverlapMs",
+        type="integer",
+        default=30000,
+        description="m4-rec: overlap between consecutive snippets.",
+    )
+
+    # m0-specific
+    metadata.add_parameter(
+        name="nChapters",
+        type="integer",
+        default=10,
+        description="m0: number of equally-spaced chapters to emit.",
+    )
+
     return metadata
 
 
-# DO NOT CHANGE the main block
-if __name__ == '__main__':
+if __name__ == "__main__":
     import sys
-    metadata = appmetadata()
+
+    md = appmetadata()
     for param in ClamsApp.universal_parameters:
-        metadata.add_parameter(**param)
-    sys.stdout.write(metadata.jsonify(pretty=True))
+        md.add_parameter(**param)
+    sys.stdout.write(md.jsonify(pretty=True))

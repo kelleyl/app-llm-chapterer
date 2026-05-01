@@ -1,9 +1,10 @@
-# Make sure clams-python version is explicitly specified, at least the lower bound
+# Pin clams-python to match the base image (see Containerfile FROM line)
 clams-python==1.3.3
 mmif-python>=1.0.0
-torch>=2.0.0
-git+https://github.com/huggingface/transformers
-accelerate>=0.20.0
-bitsandbytes>=0.41.0
-qwen-vl-utils
-Pillow>=8.0.0
+
+# DSPy drives the m3, m4-flat, m4-rec prompt programs and connects to a
+# vLLM (or any OpenAI-compatible) endpoint for the underlying LM. We do not
+# load model weights inside this container; an external LM endpoint is
+# expected (configured via the lmBaseUrl runtime parameter).
+dspy>=3.1.0
+pydantic>=2.0
